@@ -447,7 +447,7 @@ def run_sqd(
     result = (eigval,)
     if options.return_eigvec:
         if mesh.size > 1:
-            @jax.shard_map(in_specs=(P(axis_names, None),), out_specs=P(None))
+            @jax.shard_map(in_specs=(P(axis_names, None),), out_specs=P())
             def get_subspace_dim(block):
                 # (block size) if fill is not in block, 0 if block is all fill, some other value
                 # if the boundary is in the block. There is only one such block.
