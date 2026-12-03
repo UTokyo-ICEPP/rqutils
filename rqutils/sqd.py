@@ -267,6 +267,9 @@ def sqd(
     retval = (eigval,)
     if options.return_eigvec:
         eigvec, states_u, subspace_dim = result[1:]
+        if mesh.size > 1:
+            eigvec = jax.reshard(eigvec, P(None))
+            states_u = jax.reshard(states_u, P(None, None))
         basis_states = np.unpackbits(states_u[:subspace_dim], axis=-1)[:, 1:1 + states.shape[1]]
         retval += (np.array(eigvec[:subspace_dim]), basis_states)
     if options.return_niter:
@@ -444,9 +447,16 @@ def run_sqd(
     result = (eigval,)
     if options.return_eigvec:
         if mesh.size > 1:
-            eigvec = jax.reshard(eigvec, P(None))
-            states_u = jax.reshard(states_u, P(None, None))
-        subspace_dim = jnp.searchsorted(states_u[:, 0] >> 7, 1)
+            @jax.shard_map(in_specs=(P(axis_names, None),), out_specs=P(None))
+            def get_subspace_dim(block):
+                # (block size) if fill is not in block, 0 if block is all fill, some other value
+                # if the boundary is in the block. There is only one such block.
+                idx = jnp.searchsorted(block[:, 0] >> 7, 1)
+                return jax.lax.psum(idx, axis_names)
+
+            subspace_dim = get_subspace_dim(states_u)
+        else:
+            subspace_dim = jnp.searchsorted(states_u[:, 0] >> 7, 1)
         result += (eigvec, states_u, subspace_dim)
     if options.return_niter:
         result += (niter,)
