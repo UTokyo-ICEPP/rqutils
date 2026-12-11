@@ -203,7 +203,8 @@ class SQDOptions:
     """Number of remote shards of the states array to compare with the local shard at once when
        computing source indices on multiple devices. Must divide the number of devices. Larger
        values reduce the number of sorts, at the cost of memory proportional to the value.
-       Ignored on a single device."""
+       Ignored on a single device. If set to 0, all shards are staged (effectively results in an 
+       all_gather)."""
     locg_maxiter: int = 1000
     """LOCG maximum iterations."""
     locg_tol: float | None = None
@@ -354,6 +355,13 @@ def run_sqd(
     if options is None:
         options = SQDOptions()
 
+    if options.cache_strategy[0] > 0 and mesh.size > 1 and states_p.shape[0] % mesh.size == 0:
+        spec = jax.typeof(states_p).sharding.spec
+        if len(spec) == 0 or spec[0] is None:
+            if log_level <= logging.DEBUG:
+                jax.debug.print(ordered=True)("Sharding states array")
+            states_p = jax.reshard(states_p, P(axis_names, None))
+
     if log_level <= logging.DEBUG:
         jax.debug.print(ordered=True)("Uniquifying states (size {})", states_size)
 
@@ -362,13 +370,7 @@ def run_sqd(
     if options.cache_strategy[0] > 0:
         if log_level <= logging.DEBUG:
             jax.debug.print(ordered=True)("Precomputing xsources")
-
-        if mesh.size > 1:
-            # get_xsources works on sharded states; no more full sorts are needed after this point
-            if log_level <= logging.DEBUG:
-                jax.debug.print(ordered=True)("Sharding states array")
-            states_u = jax.reshard(states_u, P(axis_names, None))
-
+    
         xsources = get_xsources(hamiltonian.x, states_u, bundle=options.xsource_bundle)
 
     if options.cache_strategy[1] == 1:
@@ -773,6 +775,8 @@ def _get_xsources_sharded(
     axes = (axes,) if isinstance(axes, str) else tuple(axes)
     mesh = get_abstract_mesh()
     nshards = int(np.prod([mesh.shape[axis] for axis in axes]))
+    if bundle == 0:
+        bundle = nshards
     if bundle < 1 or nshards % bundle != 0:
         raise ValueError(f"bundle ({bundle}) must be a positive divisor of the number of shards")
     nsteps = nshards // bundle
