@@ -173,8 +173,6 @@ from scipy.sparse import coo_array, csr_array
 from rqutils.ground_locg import ground_locg
 from rqutils.paulis.symplectic import PauliSumXZ
 
-LOG = logging.getLogger(__name__)
-
 type HamiltonianInput = PauliSumXZ | tuple[Sequence[str], Sequence[Number]]
 try:
     from qiskit.quantum_info import SparsePauliOp
@@ -260,7 +258,7 @@ def sqd(
         hamiltonian = PauliSumXZ.from_paulisum(hamiltonian, force_real=True, add_padding=True)
 
     if not (mesh := get_abstract_mesh()).empty and (resid := states_size % mesh.size) != 0:
-        LOG.debug("Adjusting states_size to make the array divisible by %d", mesh.size)
+        logdebug("Adjusting states_size to make the array divisible by %d", mesh.size)
         states_size += mesh.size - resid
 
     # Need an extra left zero bit to distinguish fill-in states from the inputs after
@@ -269,10 +267,10 @@ def sqd(
     # Perhaps write a new ufunc if this becomes too slow for very large input?
     states_p = np.packbits(np.pad(states.astype(np.uint8), {1: (1, 0)}), axis=1)
 
-    LOG.debug("Starting SQD with array size %s", states_size)
+    logdebug("Starting SQD with array size %s", states_size)
     start = time.time()
     result = run_sqd(hamiltonian, states_p, states_size, options)
-    LOG.info("Found ground eigenpair in %f seconds.", time.time() - start)
+    loginfo("Found ground eigenpair in %f seconds.", time.time() - start)
     eigval = float(result[0])
     if not options.return_eigvec and not options.return_niter:
         return eigval
@@ -358,33 +356,24 @@ def run_sqd(
     if options.cache_strategy[0] > 0 and mesh.size > 1 and states_p.shape[0] % mesh.size == 0:
         spec = jax.typeof(states_p).sharding.spec
         if len(spec) == 0 or spec[0] is None:
-            if log_level <= logging.DEBUG:
-                jax.debug.print(ordered=True)("Sharding states array")
+            logdebug("Resharding states_p over axes %s", axis_names)
             states_p = jax.reshard(states_p, P(axis_names, None))
 
-    if log_level <= logging.DEBUG:
-        jax.debug.print(ordered=True)("Uniquifying states (size {})", states_size)
-
+    logdebug("Uniquifying states (size %s)", states_size)
     states_u = uniquify_states(states_p, states_size)
 
     if options.cache_strategy[0] > 0:
-        if log_level <= logging.DEBUG:
-            jax.debug.print(ordered=True)("Precomputing xsources")
-    
+        logdebug("Precomputing xsources")
         xsources = get_xsources(hamiltonian.x, states_u, bundle=options.xsource_bundle)
 
     if options.cache_strategy[1] == 1:
-        if log_level <= logging.DEBUG:
-            jax.debug.print(ordered=True)("Precomputing sign bits of diagonals")
-
+        logdebug("Precomputing sign bits of diagonals")
         diag_signs = jax.lax.scan(
             lambda _, z: (None, get_diag_signs(z, states_u)), None, hamiltonian.z
         )[1]
 
     elif options.cache_strategy[1] == 2:
-        if log_level <= logging.DEBUG:
-            jax.debug.print(ordered=True)("Precomputing diagonals")
-
+        logdebug("Precomputing diagonals")
         diagonals = jax.lax.scan(
             lambda _, v: (None, get_diagonal(v[0], v[1], states_u)),
             None,
@@ -436,14 +425,15 @@ def run_sqd(
         return 0
 
     if log_level <= logging.DEBUG:
-        jax.debug.print(ordered=True)("Generating vinit")
+        jax.debug.print(
+            "Vinit source: {} (0=nodiag, 1=from_min_diag)",
+            jnp.all(hamiltonian.x[0] == 0).astype(jnp.int32)
+        )
 
     vinit = jax.lax.cond(jnp.all(hamiltonian.x[0] == 0), vinit_from_min_diag, vinit_nodiag)
 
     if log_level <= logging.DEBUG:
-        jax.debug.print(ordered=True)(
-            "Starting minimization with cache_strategy {}", options.cache_strategy
-        )
+        jax.debug.print("Starting energy minimization")
 
     eigval, eigvec, niter = ground_locg(
         matvec,
@@ -455,6 +445,7 @@ def run_sqd(
         log_level=log_level,
     )
     result = (eigval,)
+
     if options.return_eigvec:
         if mesh.size > 1:
 
@@ -469,8 +460,10 @@ def run_sqd(
         else:
             subspace_dim = jnp.searchsorted(states_u[:, 0] >> 7, 1)
         result += (eigvec, states_u, subspace_dim)
+
     if options.return_niter:
         result += (niter,)
+
     return result
 
 
@@ -492,6 +485,7 @@ def uniquify_states(
     """
     # TODO: It should be possible to return indices even when the input is sharded
     if not return_indices and not (mesh := get_abstract_mesh()).empty:
+        logdebug("Calling _uniquify_states_sharded from uniquify_states")
         spec = jax.typeof(states_p).sharding.spec
         if len(spec) > 0 and spec[0] is not None:
             uniquified = _uniquify_states_sharded(states_p, states_size, spec[0])
@@ -670,6 +664,7 @@ def get_xsource(
     # TODO: Remove the restriction on sorted_input once sharded uniquify with return_indices=True
     # is realized
     if sorted_input and (axes := _states_sharding_axes(states_p)) is not None:
+        logdebug("Calling _get_xsources_sharded from get_xsource with bundle factor %d", bundle)
         xsource = _get_xsources_sharded(xsignature[None], states_p, axes, bundle)[0]
         return jax.reshard(xsource, P(get_abstract_mesh().axis_names))
 
@@ -738,6 +733,7 @@ def get_xsources(
     over `get_xsource`.
     """
     if sorted_input and (axes := _states_sharding_axes(states_p)) is not None:
+        logdebug("Calling _get_xsources_sharded from get_xsources with bundle factor %d", bundle)
         xsources = _get_xsources_sharded(xsignatures, states_p, axes, bundle)
         return jax.reshard(xsources, P(None, get_abstract_mesh().axis_names))
 
@@ -1065,3 +1061,14 @@ def make_x_cached_matvec(matvec: Callable, in_specs: tuple[P, ...], bundle: int 
             return jax.lax.fori_loop(0, mesh.size // bundle, from_block, jnp.zeros_like(vec_shard))
 
     return _matvec
+
+
+LOG = logging.getLogger(__name__)
+
+def loginfo(msg, *args):
+    if jax.process_index() == 0:
+        LOG.info(msg, *args)
+
+def logdebug(msg, *args):
+    if jax.process_index() == 0:
+        LOG.debug(msg, *args)
