@@ -766,7 +766,7 @@ def _get_xsources_sharded(
     sorting time is nearly linear in the array length, but requires `c` times more memory and a
     sort of `(c + 1)m` rows must be supported by the backend. Filler rows (first byte >= 128, see
     `uniquify_states`) always get -1. The result has shape `[K, N]`, is sharded along `axes` in
-    axis 1, and holds int32 indices.
+    axis 1, and holds int32 (int64 if n m > 2**31) indices.
     """
     axes = (axes,) if isinstance(axes, str) else tuple(axes)
     mesh = get_abstract_mesh()
@@ -776,7 +776,9 @@ def _get_xsources_sharded(
     if bundle < 1 or nshards % bundle != 0:
         raise ValueError(f"bundle ({bundle}) must be a positive divisor of the number of shards")
     nsteps = nshards // bundle
-    invalid = np.int32(-1)
+    index_dtype = np.int32 if states_p.shape[0] <= 2**31 else np.int64
+    invalid = index_dtype(-1)
+    logdebug("Index dtype is %s for states_p size of %d", str(index_dtype), states_p.shape[0])
 
     def shift(shards, distance):
         # Device i receives from device i + distance
@@ -795,6 +797,7 @@ def _get_xsources_sharded(
             mapped = jnp.bitwise_xor(local, xsig)  # S_loc ^ X
             joined = jnp.concatenate([remotes.reshape(nremote, nbytes), mapped], axis=0)
             *keys, idx = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=nbytes)
+            idx = idx.astype(index_dtype)
             keys = jnp.stack(keys, axis=1)  # T
             hit = (
                 jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # T[k] == T[k+1]
@@ -821,7 +824,7 @@ def _get_xsources_sharded(
         # In step i, remote shard j holds shard (my_idx + i * c + j) % n
         remotes = jnp.stack([local] + [shift(local, j) for j in range(1, bundle)])
         # Initialize from local so that the carry is device-varying
-        out = jnp.broadcast_to(jnp.full_like(local[:, 0], invalid, dtype=np.int32), (nsigs, m))
+        out = jnp.broadcast_to(jnp.full_like(local[:, 0], invalid, dtype=index_dtype), (nsigs, m))
         if nsteps > 1:
             remotes, out = jax.lax.fori_loop(0, nsteps - 1, step, (remotes, out))
         out = match_all(remotes, nsteps - 1, out)
@@ -902,7 +905,7 @@ def get_diagonal(
 
 @jax.jit
 def apply_xgrp(
-    xsource: NDArray[np.int32], diagonal: NDArray[np.inexact], vec: NDArray[np.inexact]
+    xsource: NDArray[np.integer], diagonal: NDArray[np.inexact], vec: NDArray[np.inexact]
 ) -> jax.Array:
     """Gather vector entries from the source indices and multiply them with diagonals."""
     xvec = vec.at[xsource].get(
@@ -973,7 +976,7 @@ def apply_h_z_cached(
 
 def apply_h_x_cached(
     vec_block: NDArray[np.inexact],
-    xsources_block: NDArray[np.int32],
+    xsources_block: NDArray[np.integer],
     zsignatures: NDArray[np.uint8],
     coeffs: NDArray[np.inexact],
     states_block: StateList,
@@ -993,7 +996,7 @@ def apply_h_x_cached(
 @jax.jit
 def apply_h_xs_cached(
     vec: NDArray[np.inexact],
-    xsources: NDArray[np.int32],
+    xsources: NDArray[np.integer],
     diag_signs: NDArray[np.uint8],
     coeffs: NDArray[np.inexact],
     out_block: NDArray[np.inexact],
@@ -1012,7 +1015,7 @@ def apply_h_xs_cached(
 @jax.jit
 def apply_h_xz_cached(
     vec: NDArray[np.inexact],
-    xsources: NDArray[np.int32],
+    xsources: NDArray[np.integer],
     diagonals: NDArray[np.inexact],
     out_block: NDArray[np.inexact],
     offset: int,
