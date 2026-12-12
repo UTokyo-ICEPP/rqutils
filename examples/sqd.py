@@ -110,7 +110,9 @@ def initialize_tfim(
         states_p = jnp.zeros(indices.shape + (num_bytes,), dtype=np.uint8)
         for ibit, pos in enumerate(emb):
             ibyte = num_bytes - pos // 8 - 1
-            states_p.at[:, ibyte].add((((indices >> ibit) & 1) << (pos % 8)).astype(np.uint8))
+            states_p = states_p.at[:, ibyte].add(
+                (((indices >> ibit) & 1) << (pos % 8)).astype(np.uint8)
+            )
         return states_p
 
     if (mesh := get_abstract_mesh()).empty:
