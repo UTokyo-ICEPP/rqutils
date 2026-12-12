@@ -234,6 +234,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--out", default="sqd.h5", help="Output file name.")
     parser.add_argument("--localmpi", action="store_true")
+    parser.add_argument("--profile")
     parser.add_argument("--log-level", default="INFO", help="Logging verbosity level.")
     options = parser.parse_args()
 
@@ -274,9 +275,17 @@ if __name__ == "__main__":
         locg_maxiter=options.maxiter,
         locg_tol=options.tol,
     )
+
     start = time.time()
+    if options.profile:
+        jax.profiler.start_trace(options.profile)
+
     eigval, niter = run_sqd(hamiltonian, states_p, states_p.shape[0], options=sqd_options)
+
+    if options.profile:
+        jax.profiler.stop_trace()
     end = time.time()
+
     loginfo(
         "SQD (%s) completed in %.2f seconds with %d iterations in LOCG. Ground-state energy %.6f",
         "TFIM" if options.tfim else "random",
