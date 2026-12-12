@@ -30,9 +30,10 @@ from argparse import ArgumentParser
 
 import h5py
 import jax
+import jax.numpy as jnp
 import numpy as np
 from jax.experimental.mesh_utils import create_hybrid_device_mesh
-from jax.sharding import AxisType, Mesh
+from jax.sharding import AxisType, Mesh, PartitionSpec as P, get_abstract_mesh
 from qiskit.quantum_info import SparsePauliOp
 
 from rqutils.paulis.symplectic import PauliSumXZ
@@ -102,12 +103,38 @@ def initialize_tfim(
     embedding = np.sort(rng.choice(num_qubits, num_active, replace=False))
     num_bytes = np.ceil((num_qubits + 1) / 8).astype(int)
 
-    num_samples = 2**num_active
-    states_p = np.zeros((num_samples, num_bytes), dtype=np.uint8)
-    indices = np.arange(num_samples)
-    for ibit, pos in enumerate(embedding):
-        ibyte = num_bytes - pos // 8 - 1
-        states_p[:, ibyte] |= (((indices >> ibit) & 1) << (pos % 8)).astype(np.uint8)
+    loginfo("Generating states list")
+    
+    @jax.jit
+    def make_states_list(indices, emb):
+        states_p = jnp.zeros(indices.shape + (num_bytes,), dtype=np.uint8)
+        for ibit, pos in enumerate(emb):
+            ibyte = num_bytes - pos // 8 - 1
+            states_p.at[:, ibyte].add((((indices >> ibit) & 1) << (pos % 8)).astype(np.uint8))
+        return states_p
+
+    if (mesh := get_abstract_mesh()).empty:
+        @jax.jit
+        def _local(emb):
+            key = jax.random.key(seed)
+            indices = jax.random.permutation(key, 2**num_active)
+            return make_states_list(indices, emb)
+        
+    else:
+        @jax.jit
+        @jax.shard_map(in_specs=(None,), out_specs=P(mesh.axis_names, None))
+        def _local(emb):
+            block_size = 2**num_active // mesh.size
+            start = block_size * jax.lax.axis_index(mesh.axis_names)
+            key = jax.random.key(seed)
+            indices = jax.lax.dynamic_slice(
+                jax.random.permutation(key, 2**num_active),
+                (start,),
+                (block_size,)
+            )
+            return make_states_list(indices, emb)
+
+    states_p = _local(embedding)
 
     paulis = []
     for pos1, pos2 in itertools.pairwise(embedding):
@@ -207,11 +234,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--out", default="sqd.h5", help="Output file name.")
     parser.add_argument("--localmpi", action="store_true")
+    parser.add_argument("--log-level", default="INFO", help="Logging verbosity level.")
     options = parser.parse_args()
 
     jax.config.update("jax_enable_x64", True)
     logging.basicConfig(
-        level=logging.INFO,
+        level=getattr(logging, options.log_level.upper()),
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         stream=sys.stdout,
