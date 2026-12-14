@@ -424,16 +424,13 @@ def run_sqd(
         # TODO: Come up with a way to find a good vinit when there is no diagonal term
         return 0
 
-    if log_level <= logging.DEBUG:
+    if log_level <= logging.DEBUG and jax.process_index() == 0:
         jax.debug.print(
             "Vinit source: {} (0=nodiag, 1=from_min_diag)",
             jnp.all(hamiltonian.x[0] == 0).astype(jnp.int32)
         )
 
     vinit = jax.lax.cond(jnp.all(hamiltonian.x[0] == 0), vinit_from_min_diag, vinit_nodiag)
-
-    if log_level <= logging.DEBUG:
-        jax.debug.print("Starting energy minimization")
 
     eigval, eigvec, niter = ground_locg(
         matvec,

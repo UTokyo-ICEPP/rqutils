@@ -124,7 +124,7 @@ def initialize_tfim(
         
     else:
         @jax.jit
-        @jax.shard_map(in_specs=(None,), out_specs=P(mesh.axis_names, None))
+        @jax.shard_map(in_specs=(P(None),), out_specs=P(mesh.axis_names, None))
         def _local(emb):
             block_size = 2**num_active // mesh.size
             start = block_size * jax.lax.axis_index(mesh.axis_names)
@@ -137,6 +137,8 @@ def initialize_tfim(
             return make_states_list(indices, emb)
 
     states_p = _local(embedding)
+
+    loginfo("Defining the Hamiltonian")
 
     paulis = []
     for pos1, pos2 in itertools.pairwise(embedding):
@@ -240,9 +242,11 @@ if __name__ == "__main__":
     parser.add_argument("--log-level", default="INFO", help="Logging verbosity level.")
     options = parser.parse_args()
 
+    log_level = getattr(logging, options.log_level.upper())
+
     jax.config.update("jax_enable_x64", True)
     logging.basicConfig(
-        level=getattr(logging, options.log_level.upper()),
+        level=log_level,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         stream=sys.stdout,
@@ -267,7 +271,6 @@ if __name__ == "__main__":
     if options.tol is None:
         options.tol = float(np.finfo(np.float64).eps)
 
-    # Run SQD
     sqd_options = SQDOptions(
         return_eigvec=False,
         return_niter=True,
@@ -277,12 +280,15 @@ if __name__ == "__main__":
         locg_maxiter=options.maxiter,
         locg_tol=options.tol,
     )
+    loginfo("Starting SQD run with options %s", str(sqd_options))
 
     start = time.time()
     if options.profile:
         jax.profiler.start_trace(options.profile)
 
-    eigval, niter = run_sqd(hamiltonian, states_p, states_p.shape[0], options=sqd_options)
+    eigval, niter = run_sqd(
+        hamiltonian, states_p, states_p.shape[0], options=sqd_options, log_level=log_level
+    )
 
     if options.profile:
         jax.profiler.stop_trace()
