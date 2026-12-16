@@ -254,22 +254,24 @@ def sqd(
         states_size = states.shape[0]
     if states_size < states.shape[0]:
         raise ValueError("states_size smaller than the states array length")
-    if not isinstance(hamiltonian, PauliSumXZ):
-        hamiltonian = PauliSumXZ.from_paulisum(hamiltonian, force_real=True, add_padding=True)
-
     if not (mesh := get_abstract_mesh()).empty and (resid := states_size % mesh.size) != 0:
         logdebug("Adjusting states_size to make the array divisible by %d", mesh.size)
         states_size += mesh.size - resid
+
+    if not isinstance(hamiltonian, PauliSumXZ):
+        hamiltonian = PauliSumXZ.from_paulisum(hamiltonian, force_real=True, add_padding=True)
 
     # Need an extra left zero bit to distinguish fill-in states from the inputs after
     # unique(..., size=X, fill_value=255)
     # We need to insert the bit with pad() at this point because packbits() fills from the left
     # Perhaps write a new ufunc if this becomes too slow for very large input?
     states_p = np.packbits(np.pad(states.astype(np.uint8), {1: (1, 0)}), axis=1)
+    if (pad_size := states_size > states_p.shape[0]) > 0:
+        states_p = np.pad(states_p, {0: (0, pad_size)}, constant_values=255)
 
     logdebug("Starting SQD with array size %s", states_size)
     start = time.time()
-    result = run_sqd(hamiltonian, states_p, states_size, options)
+    result = run_sqd(hamiltonian, states_p, options)
     loginfo("Found ground eigenpair in %f seconds.", time.time() - start)
     eigval = float(result[0])
     if not options.return_eigvec and not options.return_niter:
@@ -338,26 +340,27 @@ def hproj(
     return csr_array(coo_array((data, (rows, cols))))
 
 
-@jax.jit(static_argnames=["states_size", "options", "log_level"])
+@jax.jit(static_argnames=["options", "log_level"])
 def run_sqd(
     hamiltonian: PauliSumXZ,
     states_p: PackedStateList,
-    states_size: int,
     options: SQDOptions | None = None,
     log_level: int = logging.INFO,
 ) -> tuple[float] | tuple[float, jax.Array, jax.Array, int]:
     """JIT-compiled part of the SQD function."""
     mesh = get_abstract_mesh()
     axis_names = mesh.axis_names
+    states_size = states_p.shape[0]
 
     if options is None:
         options = SQDOptions()
 
-    if options.cache_strategy[0] > 0 and mesh.size > 1 and states_p.shape[0] % mesh.size == 0:
-        spec = jax.typeof(states_p).sharding.spec
-        if len(spec) == 0 or spec[0] is None:
-            logdebug("Resharding states_p over axes %s", axis_names)
-            states_p = jax.reshard(states_p, P(axis_names, None))
+    if (options.cache_strategy[0] > 0
+            and mesh.size > 1
+            and states_size % mesh.size == 0
+            and _states_sharding_axes(states_p) is None):
+        logdebug("Resharding states_p over axes %s", axis_names)
+        states_p = jax.reshard(states_p, P(axis_names, None))
 
     logdebug("Uniquifying states (size %s)", states_size)
     states_u = uniquify_states(states_p)
@@ -519,11 +522,10 @@ def uniquify_states(states_p: PackedStateList) -> PackedStateList:
     is sorted and padded with 255 at its own end. In this case ``states_size`` must be divisible by
     the number of shards.
     """
-    spec = jax.typeof(states_p).sharding.spec
-    if len(spec) > 0 and spec[0] is not None:
+    if (axes := _states_sharding_axes(states_p)) is not None:
         logdebug("Calling _uniquify_states_sharded from uniquify_states")
-        return _uniquify_states_sharded(states_p, spec[0])
-    
+        return _uniquify_states_sharded(states_p, axes)
+
     return _uniquify_states_local(states_p)
 
 
