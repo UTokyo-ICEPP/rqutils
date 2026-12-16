@@ -771,11 +771,9 @@ def _get_xsources_sharded(
         def match(remotes, istep, xsig, out):
             mapped = jnp.bitwise_xor(local, xsig)
             xsource = match_indices(mapped, remotes, lambda s: s[:, 0] >> 7 == 0)
-            hit = xsource != -1
-            target = jnp.where(hit, jnp.arange(m), m)  # m -> ignored
+            target = jnp.where(xsource != -1, jnp.arange(m), m)  # m -> ignored
             offset = (my_idx + istep * bundle) * m
-            xsource = jnp.where(hit, (xsource + offset) % states_size, xsource)
-            return out.at[target].set(xsource)
+            return out.at[target].set((xsource + offset) % states_size)
 
         def match_all(remotes, istep, out):
             remotes = remotes.reshape(nremote, nbytes)
@@ -797,8 +795,7 @@ def _get_xsources_sharded(
         out = jnp.broadcast_to(jnp.full_like(local[:, 0], invalid, dtype=index_dtype), (nsigs, m))
         if nsteps > 1:
             remotes, out = jax.lax.fori_loop(0, nsteps - 1, step, (remotes, out))
-        out = match_all(remotes, nsteps - 1, out)
-        return jnp.where(local[:, 0] >> 7 == 1, invalid, out)
+        return match_all(remotes, nsteps - 1, out)
 
     return _local(jnp.asarray(xsignatures), states_p)
 
