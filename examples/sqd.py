@@ -33,7 +33,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental.mesh_utils import create_hybrid_device_mesh
-from jax.sharding import AxisType, Mesh, PartitionSpec as P, get_abstract_mesh
+from jax.sharding import AxisType, Mesh, get_abstract_mesh
+from jax.sharding import PartitionSpec as P
 from qiskit.quantum_info import SparsePauliOp
 
 from rqutils.paulis.symplectic import PauliSumXZ
@@ -222,7 +223,10 @@ if __name__ == "__main__":
     parser.add_argument("--x-cache", type=int, default=1, help="X cache strategy.")
     parser.add_argument("--z-cache", type=int, default=0, help="Z cache strategy.")
     parser.add_argument(
-        "--shard-bundle", type=int, default=0, help="Number of shards to bundle when caching X sources."
+        "--shard-bundle",
+        type=int,
+        default=0,
+        help="Number of shards to stage on the local device at once in apply_x."
     )
     parser.add_argument(
         "--xsource-bundle",

@@ -445,7 +445,6 @@ def run_sqd(
 
     if options.return_eigvec:
         if mesh.size > 1:
-
             @jax.shard_map(in_specs=(P(axis_names, None),), out_specs=P())
             def get_subspace_dim(block):
                 # (block size) if fill is not in block, 0 if block is all fill, some other value
@@ -682,7 +681,7 @@ def get_xsource(
         idx_sorted[1:] - size,  # I[k+1] - N
         invalid,
     )
-    # Stripped-down jnp.nonzero implementation (with dtype control; othersize int64 is used
+    # Stripped-down jnp.nonzero implementation (with dtype control; otherwise int64 is used
     # unnecessarily)
     tposition = jnp.cumsum(
         jnp.bincount(jnp.cumsum(idx_sorted < size, dtype=np.int32), length=size), dtype=np.int32
@@ -971,6 +970,7 @@ def apply_h_z_cached(
     return jax.lax.scan(fn, jnp.zeros_like(vec), (xsignatures, diagonals))[0]
 
 
+@jax.jit
 def apply_h_x_cached(
     vec_block: NDArray[np.inexact],
     xsources_block: NDArray[np.integer],
@@ -1027,24 +1027,26 @@ def apply_h_xz_cached(
 
 def make_x_cached_matvec(matvec: Callable, in_specs: tuple[P, ...], bundle: int = 1):
     if (mesh := get_abstract_mesh()).size <= 1:
-
         @jax.jit
         def _matvec(vec, *_args):
             _args += (jnp.zeros_like(vec), 0)
             return matvec(vec, *_args)
 
-    else:
-        if bundle < 0 or (bundle > 0 and mesh.size % bundle != 0):
-            raise ValueError("bundle must be positive and divide the mesh size evenly")
-
+    elif bundle == 0:
         @jax.jit
         @jax.shard_map(in_specs=(P(mesh.axis_names),) + in_specs, out_specs=P(mesh.axis_names))
         def _matvec(vec_shard, *_args):
-            if bundle == 0:
-                in_vec = jax.lax.all_gather(vec_shard, mesh.axis_names, tiled=True)
-                _args += (jnp.zeros_like(vec_shard), 0)
-                return matvec(in_vec, *_args)
+            in_vec = jax.lax.all_gather(vec_shard, mesh.axis_names, tiled=True)
+            _args += (jnp.zeros_like(vec_shard), 0)
+            return matvec(in_vec, *_args)
 
+    elif bundle < 0 or mesh.size % bundle != 0:
+        raise ValueError("bundle must be positive and divide the mesh size evenly")
+
+    else:
+        @jax.jit
+        @jax.shard_map(in_specs=(P(mesh.axis_names),) + in_specs, out_specs=P(mesh.axis_names))
+        def _matvec(vec_shard, *_args):
             my_idx = jax.lax.axis_index(mesh.axis_names)
             shard_size = vec_shard.shape[0]
 
