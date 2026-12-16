@@ -463,9 +463,52 @@ def run_sqd(
     return result
 
 
+@jax.jit(static_argnames=['is_valid'])
+def match_indices(
+    needles: jax.Array,
+    haystack: jax.Array,
+    is_valid: Callable | None = None
+) -> jax.Array:
+    r"""Find elements in haystack that match those in needles and return their indices.
+    
+    Let `S` and `T` be the needles and haystack arrays, and `U = S || T` is their
+    concatenation. Let `J` be the output array of indices. We perform a stable sort of `U` along
+    with indices from `0` to `|S| + |T|` (equivalently, do a sort and an argsort of `U`). Let `P`
+    and `I` the sorted array and indices. Then, for each index `m` into `S`, if `I[k] == m` and
+    `P[k] == P[k+1]`, we have `T[I[k+1] - |S|] == S[m]` and therefore `J[m] = I[k+1] - |S|`. For `m`
+    where no such match is found, we set `J[m] = -1`.
+
+    Both `S` and `T` must be valid-unique arrays, i.e. arrays whose valid elements are unique but
+    can contain an arbitrary number of invalid elements.
+
+    Args:
+        needles: Valid-unique array of elements search.
+        haystack: Valid-unique array of elements to search from.
+        is_valid: Function to determine the validity of the elements.
+
+    Returns:
+        Indices of the elements of the haystack that match the elements of needles.
+    """
+    m, num_keys = needles.shape
+    iota = jax.lax.iota(np.int32, m + haystack.shape[0])
+    joined = jnp.concatenate([needles, haystack], axis=0)  # U
+    *keys, args = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=num_keys)  # args is I
+    keys = jnp.stack(keys, axis=1)  # P
+    hit = (
+        is_valid(keys[:-1])
+        & jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # P[k] == P[k+1]
+    )
+    # Use full_like to inherit sharding spec etc.
+    indices = jnp.full_like(needles, -1, shape=(m,), dtype=np.int32)
+    target = jnp.where(hit, args[:-1], m)  # I[k] for hitting k
+    # With mode="drop" and default target value m, args[1:] elements with hit=False are ignored
+    indices = indices.at[target].set(args[1:] - m, mode="drop")
+    return indices
+
+
 @jax.jit(static_argnames=["states_size", "return_indices"])
 def uniquify_states(
-    states_p: PackedStateList, states_size: int, return_indices: bool = False
+    states_p: PackedStateList, states_size: int | None = None, return_indices: bool = False
 ) -> StateList:
     """A stripped-down implementation of jnp.unique.
 
@@ -479,6 +522,9 @@ def uniquify_states(
     is sorted and padded with 255 at its own end. In this case ``states_size`` must be divisible by
     the number of shards.
     """
+    if states_size is None:
+        states_size = states_p.shape[0]
+
     # TODO: It should be possible to return indices even when the input is sharded
     if not return_indices and not (mesh := get_abstract_mesh()).empty:
         logdebug("Calling _uniquify_states_sharded from uniquify_states")
@@ -622,11 +668,11 @@ def _uniquify_states_sharded(
     return _local(states_p)
 
 
-@jax.jit(static_argnames=["sorted_input", "bundle"])
+@jax.jit(static_argnames=["unique_input", "bundle"])
 def get_xsource(
     xsignature: NDArray[np.uint8],
     states_p: PackedStateList,
-    sorted_input: bool = True,
+    unique_input: bool = True,
     bundle: int = 1,
 ) -> jax.Array:
     """Return an index array into the source of an X operation.
@@ -657,48 +703,19 @@ def get_xsource(
     `bundle` is the number of remote shards to be compared with the local shard at once; it must
     divide the number of shards and is ignored otherwise.
     """
-    # TODO: Remove the restriction on sorted_input once sharded uniquify with return_indices=True
-    # is realized
-    if sorted_input and (axes := _states_sharding_axes(states_p)) is not None:
+    if not unique_input:
+        states_p = uniquify_states(states_p)
+
+    if (axes := _states_sharding_axes(states_p)) is not None:
         logdebug("Calling _get_xsources_sharded from get_xsource with bundle factor %d", bundle)
-        xsource = _get_xsources_sharded(xsignature[None], states_p, axes, bundle)[0]
-        return jax.reshard(xsource, P(get_abstract_mesh().axis_names))
+        return _get_xsources_sharded(xsignature[None], states_p, axes, bundle)[0]
 
-    size = states_p.shape[0]
-    if not sorted_input:
-        states_p, sort_indices = uniquify_states(states_p, size, return_indices=True)
     mapped_states = jnp.bitwise_xor(states_p, xsignature)  # S^X
-    joined = jnp.concatenate([states_p, mapped_states], axis=0)
-    idx = jax.lax.iota(np.int32, 2 * size)
-    # lax.sort seems to leak GPU memory; can lose as much as 5 GB when sorting x of shape (5M,9)
-    sorted = jax.lax.sort(tuple(joined.T) + (idx,), num_keys=joined.shape[1])
-    joined_sorted = jnp.stack(sorted[:-1], axis=1)  # T
-    idx_sorted = sorted[-1]  # I
-    invalid = np.array(-1, dtype=np.int32)
-
-    source_idx = jnp.where(
-        jnp.all(jnp.equal(joined_sorted[:-1], joined_sorted[1:]), axis=1),  # T[k] == T[k+1]
-        idx_sorted[1:] - size,  # I[k+1] - N
-        invalid,
+    xsource = match_indices(
+        states_p,
+        mapped_states,
+        is_valid=lambda s: s[:, 0] >> 7 == 0
     )
-    # Stripped-down jnp.nonzero implementation (with dtype control; otherwise int64 is used
-    # unnecessarily)
-    tposition = jnp.cumsum(
-        jnp.bincount(jnp.cumsum(idx_sorted < size, dtype=np.int32), length=size), dtype=np.int32
-    )
-    xsource = source_idx.at[tposition].get(mode="fill", fill_value=invalid)
-    if not sorted_input:
-        xsource = (
-            jnp.arange(size)
-            .at[sort_indices]
-            .set(
-                sort_indices.at[xsource].get(
-                    mode="fill", fill_value=invalid, wrap_negative_indices=False
-                )
-            )
-        )
-    if not (mesh := get_abstract_mesh()).empty:
-        xsource = jax.reshard(xsource, P(mesh.axis_names))
     return xsource
 
 
