@@ -17,135 +17,106 @@ Typically, the projected Hamiltonian is itself still too large to be stored in m
 requiring some matrix-free method to solve the eigenvalue problem. The technical challenge is then
 threefold:
 
-- Extracting the set :math:`S` of unique bitstrings from the input list.
-- Computing (on the fly) the matrix elements :math:`\langle j | Q | k \rangle` for all
-  :math:`j, k \in S` for each term :math:`Q` of the Hamiltonian.
+- Extracting the set :math:`B = \{\mathbf{b}_n\}_{n=1}^N` of unique bitstrings from the input list.
+- Computing (on the fly) the matrix elements :math:`\langle \mathbf{b}_m | P_k | \mathbf{b}_n \rangle`
+  for all :math:`m, n` for each Pauli string :math:`P_k` of the Hamiltonian.
 - Solving the eigenvalue problem.
 
-The first point will have to be done with ``np.unique`` or an equivalent accelerated function. For
-the last point, we can use the `ground_locg` solver provided in this package, which takes a
-matrix-vector application function and an initial-guess vector as inputs. The central task here is
-thus providing the matvec function that covers the second point.
+The last point is taken care of by the `ground_locg` solver provided in this package, which takes a
+linear map (matrix-vector multiplication) function and an initial-guess vector as inputs. The
+central tasks here are thus the uniquification and the definition of the linear map function.
+Details are discussed in the following sections.
 
-Usage examples can be found at
+A usage example of this module can be found at
 `examples/sqd.py <https://github.com/UTokyo-ICEPP/rqutils/tree/main/examples/sqd.py>`__.
 
-Algorithm
-=========
+Linear map algorithm
+====================
 
-The algorithm takes advantage of the symplectic representation of Pauli strings. A term in the
-Hamiltonian is a product of a real coefficient :math:`\alpha` and a Pauli string :math:`Q`. In the
-symplectic representation,
+The linear map algorithm takes advantage of the symplectic representation of Pauli strings. The
+:math:`k`-th term in the Hamiltonian is a product of a real coefficient :math:`c_k` and a Pauli
+string :math:`P_k`. In the symplectic representation,
 
 .. math::
 
-    \alpha Q = \alpha (-i)^{xz} \left(Z^{z_{n-1}} \otimes \cdots Z^{z_{0}}\right)
-                                  \left(X^{x_{n-1}} \otimes \cdots X^{x_{0}}\right)
+    c_k P_k = c_k (-i)^{\mathbf{x}_k \cdot \mathbf{z}_k}
+                \bigotimes_{j=0}^{q-1} Z^{z_{k,j}} X^{x_{k,j}}
 
-where :math:`x` (X signature) and :math:`z` (Z signature) are binary vectors of length :math:`n`
-(number of qubits) and :math:`xz` represents their inner product. For a given bitstring
-:math:`s = [s_{n-1}, \dots, s_{0}]`, the X signature of the Hamiltonian term determines the
-existence and location of the matrix element, and the Z signature gives the sign.
+where :math:`\mathbf{x}_k` (X signature) and :math:`\mathbf{z}_k` (Z signature) are binary vectors
+of length :math:`q` (number of qubits). The X and Z signatures are bit-packed into arrays of 8-bit
+integers with a left padding 0 bit.
 
 In the preparation stage of the algorithm, the terms of the input Hamiltonian are grouped by the X
 signature (for example, XIZ and YZI will belong to the same group). For each X signature, there will
-be multiple Z signatures and the corresponding phased coefficients (:math:`\alpha (-i)^{xz}` above).
-The X and Z signatures are bit-packed into arrays of 8-bit integers.
+be multiple Z signatures and the corresponding phased coefficients
+:math:`\tilde{c}_k := c_k (-i)^{\mathbf{x}_k \cdot \mathbf{z}_k}`.
 
-The input states are then sorted and similarly bit-packed to allow bitwise operations between the
-states and the X/Z signatures. The resulting array :math:`S = [s^{0}, \dots, s^{N-1}]` is the basis
-on which the Hamiltonian is projected. We then define the initial one-hot vector of length :math:`N`
-as the input to the LOBPCG function.
-
-Let :math:`J` be the number of distinct X signatures in the Hamiltonian, and :math:`K^{(j)}` be the
-number of Z signatures and coefficients associated with the :math:`j` th X signature. The
-matrix-vector operation to be passed to the solver acts on the length-:math:`N` vector :math:`v` of
-coefficients as
+Let :math:`L` be the number of distinct X signatures in the Hamiltonian, and :math:`G_{\ell}` be the
+indices of Hamiltonian terms with the :math:`\ell`-th X signature. The
+matrix-vector operation to be passed to the solver acts on the length-:math:`N` vector :math:`\alpha`
+of amplitudes as
 
 .. math::
 
-    v' = \sum_{j=1}^{J} \left( \sum_{k=1}^{K^{(j)}} \alpha^{(j,k)} (-i)^{x^{(j)}z^{(j,k)}}
-                                            D[z^{(j,k)}] \right) \circ B[x^{(j)}](v).
+    \beta_n = \sum_{\ell=1}^{L} \left( \sum_{k \in G_{\ell}} \tilde{c}_k
+                                    (-1)^{\mathbf{b}_n \cdot \mathbf{z}_k} \right)
+                                \alpha_{\bar{\sigma}(\ell, n)}.
 
-The operation
-
-.. math::
-
-    w = B[x](v)
-
-consists of the following steps:
-
-#. Compute the source state :math:`t^{i} \leftarrow s^{i} \oplus x` of :math:`w^{i}`.
-#. If a source index :math:`j^{i}` exists such that :math:`s^{j^{i}} = t^{i}`,
-   :math:`w^{i} \leftarrow v^{j^{i}}`. Otherwise :math:`w^{i} \leftarrow 0`.
-
-The operation :math:`D[z]` is a diagonal operation that applies a sign factor to each vector entry:
+The index :math:`\bar{\sigma}(\ell, n)` (X source index) is defined by
 
 .. math::
 
-    D[z](w^{i}) = (-1)^{zs^{i}} w^{i}.
+    \mathbf{b}_n = \bar{\mathbf{x}}_{\ell} \oplus \mathbf{b}_{\bar{\sigma}(\ell, n)},
+
+where :math:`\mathbf{x}}_{\ell}` is the X signature of the :math:`\ell`-th group. If there is no
+bitstring in :math:`B` that satisfy the equation, :math:`\bar{\sigma}(\ell, n)` is set to an invalid
+index value (-1).
 
 Caching
 -------
 
-In the expressions above, source indices :math:`[j^{i}]` and sign factors :math:`[(-1)^{zs^{i}}]` do
-not depend on the coefficient vector :math:`v` and can be determined once :math:`S` is given. In
-fact, the composition of the sign factors with the coefficients
+In the expressions above, X source indices :math:`\bar{\sigma}(\ell, n)` and the diagonal factors
+:math:`(-1)^{\mathbf{b}_n \cdot \mathbf{z}_k}` do not depend on the coefficient vector
+:math:`\alpha` and can be determined once :math:`B` is given. In fact, the composition of the sign
+factors with the Pauli coefficients
 
 .. math::
 
-    C^{(j)} = \sum_{k=1}^{K^{(j)}} \alpha^{(j,k)} (-i)^{x^{(j)}z^{(j,k)}} [(-1)^{z^{(j,k)}s^{i}}]
+    \kappa_{\ell, m} = \sum_{k \in G_{\ell}} \tilde{c}_k (-1)^{\mathbf{b}_n \cdot \mathbf{z}_k}
 
 is entirely static in the same way. It is therefore possible to consider caching these vectors and
 reusing them in the repeated call to the matrix-vector function. There is however a tradeoff between
 the compute time and memory footprint, as is always the case with caching.
 
-Concretely, caching the source indices :math:`[j^{i}]` requires :math:`4 J N` bytes of memory,
-assuming :math:`N \leq 2^{31}` (which is actually the hard limit set by other constraints; see the
-next section) and therefore 32-bit (4-byte) integers are used for vector indexing. Caching the sign
-bits will require :math:`\kappa N` bytes, where
-
-.. math::
-
-    \kappa = \left\lceil \frac{\sum_{j} K^{(j)}}{8} \right\rceil
-
-is the number of bytes required to pack the sign bits for each vector entry. This "dense" packing
-however may cause inefficiencies in computation that defeats the purpose of caching. For a more
-straightforward caching, the memory requirement is inflated to :math:`\bar{\kappa} J N` bytes, where
-
-.. math::
-
-    \bar{\kappa} = \left\lceil \frac{\max_{j} K^{(j)}}{8} \right\rceil.
-
-If the entire composition of the coefficients are cached instead of the sign bits, :math:`8 J N` or
-:math:`16 J N` bytes are used, depending on whether the vector is real or complex (i.e., if there
+Concretely, caching the X source indices requires :math:`4LN` or :math:`8LN` bytes of memory,
+depending on :math:`N` (If :math:`N < 2^{31}` we use 32-bit integers to index, while larger
+:math:`N` requires 64 bits). Caching the sign bits will require :math:`\lceil \frac{K}{8} \rceil N`
+bytes, where :math:`K` is the number of distinct Paulis in the Hamiltonian. This "dense" packing
+however may cause inefficiencies in computation that defeats the purpose of caching. If the entire
+:math:`\kappa_{\ell, m}` coefficients are cached instead of the sign bits, :math:`8 L N` or
+:math:`16 L N` bytes are used, depending on whether the vector is real or complex (i.e., if there
 are terms in the Hamiltonian with odd numbers of Ys).
 
-Given that identifying :math:`[j^{i}]` is an expensive operation, while the other diagonal
+Given that identifying the X source indices is an expensive operation, while the other diagonal
 operations are not, the default behavior of this function is to cache only the source indices.
 Note however that there are cases when further caching can actually be advantageous also in terms of
-memory. This is because :math:`S` will not be used after caching both the source indices and sign
-bits / coefficient sums. Since :math:`S` occupies :math:`\left\lceil n/8 \right\rceil N` bytes of
-memory, caching setting should be adjusted according to the values of :math:`n` and
-:math:`\{K^{(j)}\}_j`.
+memory. This is because :math:`B` will not be used after caching both the source indices and sign
+bits / coefficient sums. Since :math:`B` occupies :math:`\left\lceil q/8 \right\rceil N` bytes of
+memory, caching setting should be adjusted according to the values of :math:`q` and
+:math:`K` or :math:`L`.
 
-Distributed arrays and scaling limits
-=====================================
+Distributed arrays
+==================
 
 When the SQD function is called within a context where the global mesh is set via
-``jax.set_mesh(mesh)``, the state vector is distributed (sharded) among the devices in the mesh,
-and accordingly all arrays with an axis with size :math:`N` follow the same sharding. Even the most
-aggressive caching strategy described above will be possible this way.
+``jax.set_mesh(mesh)``, the list of bitstrings :math:`B` and the state vector :math:`\alpha` are
+distributed (sharded) among the devices in the mesh, and accordingly all arrays with an axis with
+size :math:`N` follow the same sharding. Even the most aggressive caching strategy described above
+will be possible this way.
 
-However, there is a limit to scaling in :math:`N` (SQD subspace dimension) imposed by the need to
-sort the states list during the initial uniquification, and also whenever the source indices for an
-X signature is computed. At the moment, sorting must take place within a single device, with at most
-:math:`2^{32}` elements involved. Furthermore, source indices identification sorts through a stack of
-two state lists. Therefore, the maximum achievable :math:`N` is :math:`2^{31}`. A comparable limit
-is set by the GPU memory, which is at most O(100)GB per device as of mid-2026.
-
-When the source indices are cached but neither the sign bits nor the diagonals are, the state list
-:math:`S` will also be sharded after the computation of the source indices are done.
+Several internal functions take fundamentally different paths when the inputs are sharded. At the
+user level, the difference between sharded and non-sharded paths appear in the order of the subspace
+dimensions in the output.
 
 SQD API
 =======
@@ -217,7 +188,7 @@ def sqd(
 ) -> float | tuple[float, Vector, StateList]:
     r"""Perform a sample-based quantum diagonalization of the Hamiltonian.
 
-    The Hamiltonian can be given in three different forms:
+    The :math:`q`-qubit Hamiltonian can be given in three different forms:
 
     * A tuple of two lists, where the first list enumerates the Pauli strings :math:`Q` as strs and
       the second contains the coefficients :math:`\alpha`.
@@ -226,7 +197,7 @@ def sqd(
 
     States must have binary values and can be passed as an array of integers or booleans.
 
-    Internally, the states are bit-packed and represented by :math:`\lceil (n+1)/8 \rceil`
+    Internally, the states are bit-packed and represented by :math:`\lceil (q+1)/8 \rceil`
     ``uint8`` s, where the extra bit is placed at position 0 and serves as the indicator for
     spurious (fill-in) entries. Accordingly, the PauliSumXZ representation of the Hamiltonian must
     be made with ``add_padding=True``.
@@ -244,8 +215,10 @@ def sqd(
         options: Execution options.
 
     Returns:
-        Calculated ground state energy, or a tuple of energy, ground state vector, and sorted
-        uniquified states (if return_eigvec=True).
+        If both return_eigvec and return_niter are False in the options, the calculated ground state
+        energy is returned. Otherwise a tuple is returned with the energy at the first element,
+        followed by the ground state vector and sorted uniquified states if return_eigvec is True,
+        and by the number of required LOCG iterations if return_niter is True.
     """
     if isinstance(options, dict):
         options = SQDOptions(**options)
@@ -317,6 +290,7 @@ def hproj(
     Returns:
         The projected Hamiltonian as a sparse matrix.
     """
+    raise NotImplementedError("Currently under maintenance")
     if not isinstance(hamiltonian, PauliSumXZ):
         hamiltonian = PauliSumXZ.from_paulisum(hamiltonian, add_padding=True)
     if not unique_states:
@@ -511,17 +485,10 @@ def match_indices(
 
 @jax.jit
 def uniquify_states(states_p: PackedStateList) -> PackedStateList:
-    """A stripped-down implementation of jnp.unique.
+    """Return a valid-unique list of states.
 
-    The returned array will have shape (states_size, states_p.shape[1]). If states_size is greater
-    than the number of unique states, the residual entries at the end are filled with 255.
-
-    If ``states_p`` is sharded along axis 0 (and ``return_indices`` is False), the states are
-    uniquified shard by shard without ever gathering the full array on one device (see
-    `_uniquify_states_sharded`). The output is then sharded as well, but it is *not* globally
-    sorted, and the fill-in entries are not all at the end of the array: each shard of the output
-    is sorted and padded with 255 at its own end. In this case ``states_size`` must be divisible by
-    the number of shards.
+    The returned array will have the same shape as the input, and contains exactly one copy of all
+    distinct state bitstrings and as many copies of invalid (all 1) bitstrings as necessary.
     """
     if (axes := _states_sharding_axes(states_p)) is not None:
         logdebug("Calling _uniquify_states_sharded from uniquify_states")
@@ -531,7 +498,7 @@ def uniquify_states(states_p: PackedStateList) -> PackedStateList:
 
 
 def _uniquify_states_local(states_p: PackedStateList) -> PackedStateList:
-    """Single-array implementation of uniquify_states: sorted output, fill-in at the end."""
+    """Single-array implementation of uniquify_states."""
     m, num_keys = states_p.shape
     # Perform a lexsort
     iota = jax.lax.broadcasted_iota(np.int32, (m,), 0)
@@ -550,15 +517,16 @@ def _uniquify_states_sharded(
 
     `states_p` is split along axis 0 into `n` shards. The steps are:
 
-    1. Each device uniquifies its own shard independently, producing `states_size // n` sorted rows
-       with 255-filled rows at the end.
+    1. Each device uniquifies its own shard independently, producing valid-unique arrays of length
+       `m = states_size // n`.
     2. The (step 1) shards are passed around the ring of devices with `ppermute`, so that at step
        `t = 1, ..., n // 2` device `i` holds shard `j = (i + t) % n`. Device `i` finds the rows
-       that its local shard and shard `j` have in common using the same concatenate-and-stable-sort
-       trick as in `get_xsource`: with the rows of `j` placed first, `T[k] == T[k+1]` with `I[k]`
-       in `j` and `I[k+1]` in the local shard flags row `I[k+1] - m` of the local shard and row
-       `I[k]` of shard `j` as duplicates of each other. Of the two copies, the one in the shard with
-       the lower index is to be removed.
+       that its local shard and shard `j` have in common using `match_indices`. The function returns
+       an array of indices `I` into the remote shard identifying common entries between the two
+       shards. Index `I[p]` is the location in the remote shard of the entry identical to the `p` th
+       entry of the local shard, and is -1 if such an entry is not found. Therefore, if `I[p] >= 0`,
+       `p` th row of the local shard and `I[p]` th row of the remote shard are duplicates. Of the
+       two copies, the one in the shard with the lower index is to be removed.
     3. Because the unordered pair of shards `{i, j}` is visited from `i` when `j = i + t` for some
        `t < n / 2` (and, for even `n`, from the lower-indexed device when `t = n / 2`), every pair
        is compared exactly once and each device sorts only about `n / 2` times. If the copy to be
@@ -570,8 +538,8 @@ def _uniquify_states_sharded(
 
     A state present in the shards `i_1 < i_2 < ... < i_k` is removed from all but `i_k`, since in
     every comparison the copy in the lower-indexed shard is flagged and the flags depend only on
-    the shards from step 1. Each device sorts arrays of `2m` rows (`m = states_size // n`) rather
-    than the full array, which also removes the limit on the array size imposed by `lax.sort`.
+    the shards from step 1. Each device sorts arrays of `2m` rows rather than the full array, which
+    also removes the limit on the array size imposed by `lax.sort`.
     """
     states_size = states_p.shape[0]
     axes = (axes,) if isinstance(axes, str) else tuple(axes)
@@ -649,33 +617,11 @@ def get_xsource(
     unique_input: bool = True,
     bundle: int = 1,
 ) -> jax.Array:
-    """Return an index array into the source of an X operation.
+    """Return the X source indices of the X signature.
 
-    Let `V` be a vector of complex or float values with shape `[N]`, `S` be a unique 2-d array
-    of uint8 with shape `[N, B]` where `B = ceil(Q/8)`, and `X` be a vector of uint8 with shape
-    `[B]`. An unpacked (truncated to `Q` bits) `X` is a bitstring that represents the location of X
-    being applied to the states in `S`; X (I) is applied to qubit `q` if `Q-q-1`th bit is 1 (0). Let
-    `P` be the projector of the shape `[2 ** Q]` state vector `W` onto `V`.
-
-    We want to find a vector of indices `A` where `(PXW)[i] = V[A[i]]`. This is trivial if `P` is
-    the identity (or equivalently if `S` contains all bitstrings from `0` to `2^Q-1`), because then
-    we know that `S[i] = i` and therefore `A[i] = i ^ X`. In the presence of a nontrivial
-    projection, we must take care of not only the source location but also the existence of the
-    source itself, since it is not guaranteed that `S[i] ^ X` is in `S`. When it is not, we set
-    `A[i] = -1` so that `V[A[i]]` can default to a `fill_value` of 0.0 through `at[].get()` applied
-    to `V`.
-
-    To find `A`, we first concatenate `S` and `S ^ X` into a `[2N, B]` array and perform a stable
-    sort along axis 0 to obtain an array `T`. Indices from `0` to `2N` are sorted together so that
-    the resulting index array `I` has value `i` at index `k` such that `T[k] = S[i]` (`i < N`) or
-    `T[k] = (S^X)[i-N]` (`i >= N`). Then, if `T[k] == T[k+1]`, `A[I[k]] = I[k+1] - N`. On the other
-    hand, `T[k] != T[k+1]` where `I[k] < N` implies that the source bitstring does not exist for
-    `S[I[k]]` and therefore `A[I[k]]` must be set to `-1`.
-
-    If `sorted_input` is True and `states_p` is sharded along axis 0, the matching is done shard by
-    shard without ever gathering `S` on a single device (see `_get_xsource_sharded`). In this case
-    `bundle` is the number of remote shards to be compared with the local shard at once; it must
-    divide the number of shards and is ignored otherwise.
+    If `states_p` is sharded along axis 0, the matching is done shard by shard (see
+    `_get_xsource_sharded`). In this case `bundle` is the number of remote shards to be compared
+    with the local shard at once; it must divide the number of shards and is ignored otherwise.
     """
     if not unique_input:
         states_p = uniquify_states(states_p)
@@ -698,12 +644,11 @@ def get_xsources(
 ) -> jax.Array:
     """Return the stacked outputs of `get_xsource` for all rows of `xsignatures`.
 
-    The result has shape `[K, N]` for `xsignatures` of shape `[K, B]`. If `sorted_input` is True
-    and `states_p` is sharded along axis 0, the data transfers between devices are shared among all
-    `K` signatures: each remote shard (or bundle of shards, see `bundle`) is transferred once and
-    then compared with the local shard for all signatures in turn, instead of the whole ring of
-    transfers being repeated `K` times (see `_get_xsources_sharded`). Otherwise this is a loop
-    over `get_xsource`.
+    The result has shape `[L, N]` for `xsignatures` of shape `[L, Q]`. If `states_p` is sharded
+    along axis 0, the data transfers between devices are shared among all `L` signatures: each
+    remote shard (or bundle of shards, see `bundle`) is transferred once and then compared with the
+    local shard for all signatures in turn, instead of the whole ring of transfers being repeated
+    `L` times (see `_get_xsources_sharded`). Otherwise this is a loop over `get_xsource`.
     """
     if not unique_input:
         states_p = uniquify_states(states_p)
@@ -723,24 +668,22 @@ def _get_xsources_sharded(
     axes: str | tuple[str, ...],
     bundle: int = 1,
 ) -> jax.Array:
-    """Sharded version of get_xsource for unique input and multiple X signatures.
+    """Sharded version of get_xsource for multiple X signatures.
 
     `states_p` is split along axis 0 into `n` contiguous shards of `m` rows each. The rows must be
     unique (except for filler rows), but their order within and across shards does not matter. Each
-    device visits all `n` shards of `S` (its own first, then the others, brought in with
+    device visits all `n` shards of `B` (its own first, then the others, brought in with
     `ppermute`) in `n / c` steps, where `c` is `bundle`. In each step `c` shards `R_1, ..., R_c`
-    are transferred once, and then, for each of the `K` rows `X` of `xsignatures` in turn, they are
-    concatenated (in this order) with `S_loc ^ X` and the result is sorted with the same
-    stable-sort trick used in the unsharded case. Because `S` is unique and `x -> x ^ X` is a
-    bijection, each key occurs at most once among the `R`s and once in `S_loc ^ X`, and a hit at
-    sorted position `k` (`T[k] == T[k+1]`, `I[k] < cm <= I[k+1]`) means that `A[I[k+1] - cm]` is the
-    global index of row `I[k]` of the concatenated `R`s.
+    are transferred once, and then, for each of the `L` rows `x` of `xsignatures` in turn, they are
+    compared with `S_loc ^ x` via `match_indices`. The returned indices point to locations in the
+    bundled remote shards where rows that match those of `S_loc ^ x` were found. The final X source
+    indices are obtained by shifting these indices by an offset.
 
-    Each device sorts `K n / c` arrays of length `(c + 1)m` instead of `K` arrays of length `2nm`,
-    and the number of `ppermute` calls is independent of `K`. Larger `c` is faster as long as
+    Each device sorts `L n / c` arrays of length `(c + 1)m` instead of `L` arrays of length `2nm`,
+    and the number of `ppermute` calls is independent of `L`. Larger `c` is faster as long as
     sorting time is nearly linear in the array length, but requires `c` times more memory and a
     sort of `(c + 1)m` rows must be supported by the backend. Filler rows (first byte >= 128, see
-    `uniquify_states`) always get -1. The result has shape `[K, N]`, is sharded along `axes` in
+    `uniquify_states`) always get -1. The result has shape `[L, N]`, is sharded along `axes` in
     axis 1, and holds int32 (int64 if n m > 2**31) indices.
     """
     axes = (axes,) if isinstance(axes, str) else tuple(axes)
