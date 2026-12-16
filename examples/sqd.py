@@ -186,13 +186,17 @@ def setup_multigpu(gpus: str, localmpi: bool):
         comm = MPI.COMM_WORLD
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus.split(",")[comm.Get_rank()]
         jax.distributed.initialize("localhost:10000", comm.Get_size(), comm.Get_rank())
-        loginfo("Local multi-process parallelization using GPUs %s", gpus)
+        loginfo("Using MPI for local inter-process communication")
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus
-        loginfo("Parallelizing over GPUs %s", gpus)
 
+    if (ndev := jax.device_count()) == 1:
+        loginfo("Using GPU %s", gpus)
+        return None
+    
+    loginfo("Parallelizing over GPUs %s", gpus)
     axis_names = ("x",)
-    return jax.make_mesh((jax.device_count(),), axis_names, axis_types=(AxisType.Explicit,))
+    return jax.make_mesh((ndev,), axis_names, axis_types=(AxisType.Explicit,))
 
 
 def loginfo(msg, *args):
@@ -291,7 +295,7 @@ if __name__ == "__main__":
         jax.profiler.start_trace(options.profile)
 
     eigval, niter = run_sqd(
-        hamiltonian, states_p, states_p.shape[0], options=sqd_options, log_level=log_level
+        hamiltonian, states_p, options=sqd_options, log_level=log_level
     )
 
     if options.profile:
