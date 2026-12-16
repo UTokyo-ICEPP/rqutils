@@ -360,7 +360,7 @@ def run_sqd(
             states_p = jax.reshard(states_p, P(axis_names, None))
 
     logdebug("Uniquifying states (size %s)", states_size)
-    states_u = uniquify_states(states_p, states_size)
+    states_u = uniquify_states(states_p)
 
     if options.cache_strategy[0] > 0:
         logdebug("Precomputing xsources")
@@ -499,17 +499,14 @@ def match_indices(
         & jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # P[k] == P[k+1]
     )
     # Use full_like to inherit sharding spec etc.
-    indices = jnp.full_like(needles, -1, shape=(m,), dtype=np.int32)
-    target = jnp.where(hit, args[:-1], m)  # I[k] for hitting k
-    # With mode="drop" and default target value m, args[1:] elements with hit=False are ignored
-    indices = indices.at[target].set(args[1:] - m, mode="drop")
+    indices = jnp.full_like(needles[:, 0], -1, dtype=np.int32)
+    target = jnp.where(hit, args[:-1], m)  # I[k] for hitting k. Slots with target=m are ignored
+    indices = indices.at[target].set(args[1:] - m)
     return indices
 
 
-@jax.jit(static_argnames=["states_size", "return_indices"])
-def uniquify_states(
-    states_p: PackedStateList, states_size: int | None = None, return_indices: bool = False
-) -> StateList:
+@jax.jit
+def uniquify_states(states_p: PackedStateList) -> PackedStateList:
     """A stripped-down implementation of jnp.unique.
 
     The returned array will have shape (states_size, states_p.shape[1]). If states_size is greater
@@ -522,52 +519,30 @@ def uniquify_states(
     is sorted and padded with 255 at its own end. In this case ``states_size`` must be divisible by
     the number of shards.
     """
-    if states_size is None:
-        states_size = states_p.shape[0]
-
-    # TODO: It should be possible to return indices even when the input is sharded
     spec = jax.typeof(states_p).sharding.spec
-    if not return_indices and len(spec) > 0 and spec[0] is not None:
+    if len(spec) > 0 and spec[0] is not None:
         logdebug("Calling _uniquify_states_sharded from uniquify_states")
-        return _uniquify_states_sharded(states_p, states_size, spec[0])
+        return _uniquify_states_sharded(states_p, spec[0])
     
-    return _uniquify_states_local(states_p, states_size, return_indices)
+    return _uniquify_states_local(states_p)
 
 
-def _uniquify_states_local(
-    states_p: PackedStateList, states_size: int, return_indices: bool = False
-) -> StateList:
+def _uniquify_states_local(states_p: PackedStateList) -> PackedStateList:
     """Single-array implementation of uniquify_states: sorted output, fill-in at the end."""
+    m, num_keys = states_p.shape
     # Perform a lexsort
-    iota = jax.lax.broadcasted_iota(np.int32, (states_p.shape[0],), 0)
-    perm = jax.lax.sort((*states_p.T, iota), dimension=0, num_keys=states_p.shape[1])[-1]
+    iota = jax.lax.broadcasted_iota(np.int32, (m,), 0)
+    perm = jax.lax.sort((*states_p.T, iota), dimension=0, num_keys=num_keys)[-1]
     states_srt = states_p[perm]
     # Uniqueness flag for elements 1 to N-1
     is_unique = jnp.any(jax.lax.ne(states_srt[1:], states_srt[:-1]), axis=1)
-    # Element 0 is always considered unique -> add 1
-    total_unique = jnp.sum(is_unique, dtype=np.int32) + 1
-    # This cumsum(bincount(cumsum)) accounts for the uniqueness of the 0th element
-    idx_unique = jnp.cumsum(
-        jnp.bincount(jnp.cumsum(is_unique, dtype=np.int32), length=states_size), dtype=np.int32
-    )
-    # Finally flag out filler slots by setting total_unique: to -1
-    if states_size != states_p.shape[0]:
-        iota = jax.lax.broadcasted_iota(np.int32, (states_size,), 0)
-    idx_unique = jnp.where(iota < total_unique, idx_unique, -1)
-    # With wrap_negative_indices=False we'll have 255 for filler slots
-    uniquified = states_srt.at[idx_unique].get(
-        mode="fill", fill_value=255, wrap_negative_indices=False
-    )
-    if return_indices:
-        return uniquified, perm.at[idx_unique].get(
-            mode="fill", fill_value=-1, wrap_negative_indices=False
-        )
-    return uniquified
+    idx_dup = jnp.where(is_unique, m, iota[1:])
+    return states_srt.at[idx_dup].set(255)
 
 
 def _uniquify_states_sharded(
-    states_p: PackedStateList, states_size: int, axes: str | tuple[str, ...]
-) -> StateList:
+    states_p: PackedStateList, axes: str | tuple[str, ...]
+) -> PackedStateList:
     """Sharded version of uniquify_states.
 
     `states_p` is split along axis 0 into `n` shards. The steps are:
@@ -595,6 +570,7 @@ def _uniquify_states_sharded(
     the shards from step 1. Each device sorts arrays of `2m` rows (`m = states_size // n`) rather
     than the full array, which also removes the limit on the array size imposed by `lax.sort`.
     """
+    states_size = states_p.shape[0]
     axes = (axes,) if isinstance(axes, str) else tuple(axes)
     mesh = get_abstract_mesh()
     nshards = int(np.prod([mesh.shape[axis] for axis in axes]))
@@ -609,7 +585,7 @@ def _uniquify_states_sharded(
 
     @jax.shard_map(in_specs=P(axes, None), out_specs=P(axes, None))
     def _local(block):
-        local = _uniquify_states_local(block, m)
+        local = _uniquify_states_local(block)
         if nshards == 1:
             return local
 
@@ -656,10 +632,9 @@ def _uniquify_states_sharded(
         # rdup now belongs to shard (my_idx + nsteps) % n
         ldup |= jax.lax.ppermute(rdup, axes, perm_home)
 
-        # Move the surviving rows to the front
-        keep = jnp.logical_not(ldup) & (local[:, 0] >> 7 == 0)
-        position = jnp.where(keep, jnp.cumsum(keep, dtype=np.int32) - 1, m)
-        return jnp.full_like(local, 255).at[position].set(local, mode="drop")
+        # Overwrite entries flagged as duplicates with 255
+        remove_idx = jnp.where(ldup, jnp.arange(m), m)  # m -> ignored
+        return local.at[remove_idx].set(255)
 
     return _local(states_p)
 
@@ -809,10 +784,10 @@ def _get_xsources_sharded(
                 & (idx[:-1] < nremote)  # I[k] is in remotes
                 & (idx[1:] >= nremote)  # I[k+1] is in mapped
             )
-            target = jnp.where(hit, idx[1:] - nremote, m)  # m is out of bounds -> dropped
+            target = jnp.where(hit, idx[1:] - nremote, m)  # m -> ignored
             # Row idx[:-1] % m of the (idx[:-1] // m)th remote shard of this step
             shard_idx = (my_idx + istep * bundle + idx[:-1] // m) % nshards
-            return out.at[target].set(shard_idx * m + idx[:-1] % m, mode="drop")
+            return out.at[target].set(shard_idx * m + idx[:-1] % m)
 
         def match_all(remotes, istep, out):
             def one(k, out):
