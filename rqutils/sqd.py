@@ -494,12 +494,14 @@ def match_indices(
     """
     m, num_keys = needles.shape
     iota = jax.lax.iota(np.int32, m + haystack.shape[0])
-    joined = jnp.concatenate([needles, haystack], axis=0)  # U
-    *keys, args = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=num_keys)  # args is I
-    keys = jnp.stack(keys, axis=1)  # P
-    hit = jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # P[k] == P[k+1]
+    args = jax.lax.sort(
+        tuple(jnp.concatenate([n, h]) for n, h in zip(needles.T, haystack.T)) + (iota,),
+        num_keys=num_keys
+    )[-1]  # I
+    sorted = jnp.concatenate([needles, haystack], axis=0)[args]  # P
+    hit = jnp.all(jnp.equal(sorted[:-1], sorted[1:]), axis=1)  # P[k] == P[k+1]
     if is_valid is not None:
-        hit &= is_valid(keys[:-1])
+        hit &= is_valid(sorted[:-1])
     # Use full_like to inherit sharding spec etc.
     indices = jnp.full_like(needles[:, 0], -1, dtype=np.int32)
     target = jnp.where(hit, args[:-1], m)  # I[k] for hitting k. Slots with target=m are ignored
