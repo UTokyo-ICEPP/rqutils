@@ -497,10 +497,9 @@ def match_indices(
     joined = jnp.concatenate([needles, haystack], axis=0)  # U
     *keys, args = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=num_keys)  # args is I
     keys = jnp.stack(keys, axis=1)  # P
-    hit = (
-        is_valid(keys[:-1])
-        & jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # P[k] == P[k+1]
-    )
+    hit = jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # P[k] == P[k+1]
+    if is_valid is not None:
+        hit &= is_valid(keys[:-1])
     # Use full_like to inherit sharding spec etc.
     indices = jnp.full_like(needles[:, 0], -1, dtype=np.int32)
     target = jnp.where(hit, args[:-1], m)  # I[k] for hitting k. Slots with target=m are ignored
@@ -688,21 +687,11 @@ def get_xsource(
     return xsource
 
 
-def _states_sharding_axes(states_p: PackedStateList) -> str | tuple[str, ...] | None:
-    """Return the mesh axes along which axis 0 of states_p is sharded, or None."""
-    if get_abstract_mesh().empty:
-        return None
-    spec = jax.typeof(states_p).sharding.spec
-    if len(spec) > 0 and spec[0] is not None:
-        return spec[0]
-    return None
-
-
-@jax.jit(static_argnames=["sorted_input", "bundle"])
+@jax.jit(static_argnames=["unique_input", "bundle"])
 def get_xsources(
     xsignatures: NDArray[np.uint8],
     states_p: PackedStateList,
-    sorted_input: bool = True,
+    unique_input: bool = True,
     bundle: int = 1,
 ) -> jax.Array:
     """Return the stacked outputs of `get_xsource` for all rows of `xsignatures`.
@@ -714,13 +703,15 @@ def get_xsources(
     transfers being repeated `K` times (see `_get_xsources_sharded`). Otherwise this is a loop
     over `get_xsource`.
     """
-    if sorted_input and (axes := _states_sharding_axes(states_p)) is not None:
+    if not unique_input:
+        states_p = uniquify_states(states_p)
+
+    if (axes := _states_sharding_axes(states_p)) is not None:
         logdebug("Calling _get_xsources_sharded from get_xsources with bundle factor %d", bundle)
-        xsources = _get_xsources_sharded(xsignatures, states_p, axes, bundle)
-        return jax.reshard(xsources, P(None, get_abstract_mesh().axis_names))
+        return _get_xsources_sharded(xsignatures, states_p, axes, bundle)
 
     return jax.lax.scan(
-        lambda _, x: (None, get_xsource(x, states_p, sorted_input, bundle)), None, xsignatures
+        lambda _, x: (None, get_xsource(x, states_p, bundle)), None, xsignatures
     )[1]
 
 
@@ -758,9 +749,10 @@ def _get_xsources_sharded(
     if bundle < 1 or nshards % bundle != 0:
         raise ValueError(f"bundle ({bundle}) must be a positive divisor of the number of shards")
     nsteps = nshards // bundle
-    index_dtype = np.int32 if states_p.shape[0] <= 2**31 else np.int64
+    states_size = states_p.shape[0]
+    index_dtype = np.int32 if states_size <= 2**31 else np.int64
     invalid = index_dtype(-1)
-    logdebug("Index dtype is %s for states_p size of %d", str(index_dtype), states_p.shape[0])
+    logdebug("Index dtype is %s for states_p size of %d", str(index_dtype), states_size)
 
     def shift(shards, distance):
         # Device i receives from device i + distance
@@ -773,25 +765,19 @@ def _get_xsources_sharded(
         nsigs = xsigs.shape[0]
         nremote = bundle * m
         my_idx = jax.lax.axis_index(axes)
-        iota = jax.lax.iota(np.int32, nremote + m)
 
         def match(remotes, istep, xsig, out):
-            mapped = jnp.bitwise_xor(local, xsig)  # S_loc ^ X
-            joined = jnp.concatenate([remotes.reshape(nremote, nbytes), mapped], axis=0)
-            *keys, idx = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=nbytes)
-            idx = idx.astype(index_dtype)
-            keys = jnp.stack(keys, axis=1)  # T
-            hit = (
-                jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # T[k] == T[k+1]
-                & (idx[:-1] < nremote)  # I[k] is in remotes
-                & (idx[1:] >= nremote)  # I[k+1] is in mapped
-            )
-            target = jnp.where(hit, idx[1:] - nremote, m)  # m -> ignored
-            # Row idx[:-1] % m of the (idx[:-1] // m)th remote shard of this step
-            shard_idx = (my_idx + istep * bundle + idx[:-1] // m) % nshards
-            return out.at[target].set(shard_idx * m + idx[:-1] % m)
+            mapped = jnp.bitwise_xor(local, xsig)
+            xsource = match_indices(mapped, remotes, lambda s: s[:, 0] >> 7 == 0)
+            hit = xsource != -1
+            target = jnp.where(hit, jnp.arange(m), m)  # m -> ignored
+            offset = (my_idx + istep * bundle) * m
+            xsource = jnp.where(hit, (xsource + offset) % states_size, xsource)
+            return out.at[target].set(xsource)
 
         def match_all(remotes, istep, out):
+            remotes = remotes.reshape(nremote, nbytes)
+
             def one(k, out):
                 return out.at[k].set(match(remotes, istep, xsigs[k], out[k]))
 
@@ -1049,6 +1035,16 @@ def make_x_cached_matvec(matvec: Callable, in_specs: tuple[P, ...], bundle: int 
             return jax.lax.fori_loop(0, mesh.size // bundle, from_block, jnp.zeros_like(vec_shard))
 
     return _matvec
+
+
+def _states_sharding_axes(states_p: PackedStateList) -> str | tuple[str, ...] | None:
+    """Return the mesh axes along which axis 0 of states_p is sharded, or None."""
+    if get_abstract_mesh().empty:
+        return None
+    spec = jax.typeof(states_p).sharding.spec
+    if len(spec) > 0 and spec[0] is not None:
+        return spec[0]
+    return None
 
 
 LOG = logging.getLogger(__name__)
