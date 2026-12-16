@@ -526,12 +526,11 @@ def uniquify_states(
         states_size = states_p.shape[0]
 
     # TODO: It should be possible to return indices even when the input is sharded
-    if not return_indices and not (mesh := get_abstract_mesh()).empty:
+    spec = jax.typeof(states_p).sharding.spec
+    if not return_indices and len(spec) > 0 and spec[0] is not None:
         logdebug("Calling _uniquify_states_sharded from uniquify_states")
-        spec = jax.typeof(states_p).sharding.spec
-        if len(spec) > 0 and spec[0] is not None:
-            uniquified = _uniquify_states_sharded(states_p, states_size, spec[0])
-            return jax.reshard(uniquified, P(mesh.axis_names, None))
+        return _uniquify_states_sharded(states_p, states_size, spec[0])
+    
     return _uniquify_states_local(states_p, states_size, return_indices)
 
 
@@ -614,54 +613,51 @@ def _uniquify_states_sharded(
         if nshards == 1:
             return local
 
-        nbytes = local.shape[1]
         my_idx = jax.lax.axis_index(axes)
-        iota = jax.lax.iota(np.int32, 2 * m)
 
-        def flag_duplicates(t, remote, dup, rdup):
-            joined = jnp.concatenate([remote, local], axis=0)
-            *keys, idx = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=nbytes)
-            keys = jnp.stack(keys, axis=1)  # T
-            hit = (
-                jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # T[k] == T[k+1]
-                & (idx[:-1] < m)  # I[k] is in remote
-                & (idx[1:] >= m)  # I[k+1] is in local
+        def flag_duplicates(remote_higher, remote, ldup, rdup):
+            rindices = match_indices(local, remote, lambda s: s[:, 0] >> 7 == 0)
+            # The copy in the shard with the lower index is removed.
+            ldup, rdup = jax.lax.cond(
+                remote_higher,
+                lambda l, r: (l | (rindices != -1), r),
+                lambda l, r: (l, r.at[rindices].set(True, wrap_negative_indices=False)),
+                ldup, rdup
             )
-            # The copy in the shard with the lower index is removed. The remote shard has the higher
-            # index unless the ring wrapped around.
-            remote_higher = my_idx + t < nshards
-            local_target = jnp.where(hit & remote_higher, idx[1:] - m, m)  # m -> dropped
-            remote_target = jnp.where(hit & ~remote_higher, idx[:-1], m)
-            dup = dup.at[local_target].set(True, mode="drop")
-            rdup = rdup.at[remote_target].set(True, mode="drop")
-            return dup, rdup
+            return ldup, rdup
 
-        def check(t, remote, dup, rdup):
+        def check(t, remote, ldup, rdup):
             # Each pair of shards must be compared once. At t = n / 2 (even n), device i and device
             # i + n / 2 hold each other's shards; the lower-indexed one does the work.
-            active = (2 * t < nshards) | (my_idx + t < nshards)
+            # The remote shard has the higher index unless the ring wrapped around.
+            remote_higher = my_idx + t < nshards
+            active = (2 * t < nshards) | remote_higher
             return jax.lax.cond(
-                active, flag_duplicates, lambda t, r, d, rd: (d, rd), t, remote, dup, rdup
+                active,
+                flag_duplicates,
+                lambda rh, r, ld, rd: (ld, rd),
+                remote_higher, remote, ldup, rdup
             )
 
         def step(t, carry):
-            remote, dup, rdup = carry
+            remote, ldup, rdup = carry
             # Issue the transfer first so that it can overlap with the sort
             next_remote = jax.lax.ppermute(remote, axes, perm_next)
-            dup, rdup = check(t, remote, dup, rdup)
+            ldup, rdup = check(t, remote, ldup, rdup)
             # The flags of the remote shard travel with it
-            return next_remote, dup, jax.lax.ppermute(rdup, axes, perm_next)
+            return next_remote, ldup, jax.lax.ppermute(rdup, axes, perm_next)
 
         # Initialize from local so that the carries are device-varying
-        dup = jnp.zeros_like(local[:, 0], dtype=bool)
+        ldup = jnp.zeros_like(local[:, 0], dtype=bool)
         remote = jax.lax.ppermute(local, axes, perm_next)  # shard (my_idx + 1) % n
-        remote, dup, rdup = jax.lax.fori_loop(1, nsteps, step, (remote, dup, jnp.zeros_like(dup)))
-        dup, rdup = check(nsteps, remote, dup, rdup)
+        rdup = jnp.zeros_like(ldup)
+        remote, ldup, rdup = jax.lax.fori_loop(1, nsteps, step, (remote, ldup, rdup))
+        ldup, rdup = check(nsteps, remote, ldup, rdup)
         # rdup now belongs to shard (my_idx + nsteps) % n
-        dup |= jax.lax.ppermute(rdup, axes, perm_home)
+        ldup |= jax.lax.ppermute(rdup, axes, perm_home)
 
         # Move the surviving rows to the front
-        keep = jnp.logical_not(dup) & (local[:, 0] >> 7 == 0)
+        keep = jnp.logical_not(ldup) & (local[:, 0] >> 7 == 0)
         position = jnp.where(keep, jnp.cumsum(keep, dtype=np.int32) - 1, m)
         return jnp.full_like(local, 255).at[position].set(local, mode="drop")
 
@@ -711,11 +707,7 @@ def get_xsource(
         return _get_xsources_sharded(xsignature[None], states_p, axes, bundle)[0]
 
     mapped_states = jnp.bitwise_xor(states_p, xsignature)  # S^X
-    xsource = match_indices(
-        states_p,
-        mapped_states,
-        is_valid=lambda s: s[:, 0] >> 7 == 0
-    )
+    xsource = match_indices(states_p, mapped_states, lambda s: s[:, 0] >> 7 == 0)
     return xsource
 
 
