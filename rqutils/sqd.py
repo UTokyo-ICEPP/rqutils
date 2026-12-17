@@ -172,8 +172,7 @@ class SQDOptions:
     """Number of remote shards of the states array to compare with the local shard at once when
        computing source indices on multiple devices. Must divide the number of devices. Larger
        values reduce the number of sorts, at the cost of memory proportional to the value.
-       Ignored on a single device. If set to 0, all shards are staged (effectively results in an 
-       all_gather)."""
+       Ignored on a single device. If set to 0, all shards are staged via all_gather."""
     locg_maxiter: int = 1000
     """LOCG maximum iterations."""
     locg_tol: float | None = None
@@ -444,7 +443,8 @@ def run_sqd(
 def match_indices(
     needles: jax.Array,
     haystack: jax.Array,
-    is_valid: Callable | None = None
+    is_valid: Callable | None = None,
+    not_found: int | None = None
 ) -> jax.Array:
     r"""Find elements in haystack that match those in needles and return their indices.
     
@@ -467,9 +467,12 @@ def match_indices(
         Indices of the elements of the haystack that match the elements of needles.
     """
     m, num_keys = needles.shape
-    iota = jax.lax.iota(np.int32, m + haystack.shape[0])
+    n = haystack.shape[0]
+    if not_found is None:
+        not_found = n
+    iota = jax.lax.iota(np.int32, m + n)
     args = jax.lax.sort(
-        tuple(jnp.concatenate([n, h]) for n, h in zip(needles.T, haystack.T)) + (iota,),
+        tuple(jnp.concatenate([x, y]) for x, y in zip(needles.T, haystack.T)) + (iota,),
         num_keys=num_keys
     )[-1]  # I
     sorted = jnp.concatenate([needles, haystack], axis=0)[args]  # P
@@ -477,7 +480,7 @@ def match_indices(
     if is_valid is not None:
         hit &= is_valid(sorted[:-1])
     # Use full_like to inherit sharding spec etc.
-    indices = jnp.full_like(needles[:, 0], -1, dtype=np.int32)
+    indices = jnp.full_like(needles[:, 0], not_found, dtype=np.int32)
     target = jnp.where(hit, args[:-1], m)  # I[k] for hitting k. Slots with target=m are ignored
     indices = indices.at[target].set(args[1:] - m)
     return indices
@@ -567,8 +570,8 @@ def _uniquify_states_sharded(
             # The copy in the shard with the lower index is removed.
             ldup, rdup = jax.lax.cond(
                 remote_higher,
-                lambda l, r: (l | (rindices != -1), r),
-                lambda l, r: (l, r.at[rindices].set(True, wrap_negative_indices=False)),
+                lambda l, r: (l | (rindices != m), r),
+                lambda l, r: (l, r.at[rindices].set(True)),
                 ldup, rdup
             )
             return ldup, rdup
@@ -679,7 +682,7 @@ def _get_xsources_sharded(
     bundled remote shards where rows that match those of `S_loc ^ x` were found. The final X source
     indices are obtained by shifting these indices by an offset.
 
-    Each device sorts `L n / c` arrays of length `(c + 1)m` instead of `L` arrays of length `2nm`,
+    Each device sorts `L n / c` arrays of length `(c + 1)m` instead of `L n` arrays of length `2m`,
     and the number of `ppermute` calls is independent of `L`. Larger `c` is faster as long as
     sorting time is nearly linear in the array length, but requires `c` times more memory and a
     sort of `(c + 1)m` rows must be supported by the backend. Filler rows (first byte >= 128, see
@@ -693,51 +696,67 @@ def _get_xsources_sharded(
         bundle = nshards
     if bundle < 1 or nshards % bundle != 0:
         raise ValueError(f"bundle ({bundle}) must be a positive divisor of the number of shards")
+    states_size, nbytes = states_p.shape
+    m = states_size // nshards
+    nremote = bundle * m
     nsteps = nshards // bundle
-    states_size = states_p.shape[0]
-    index_dtype = np.int32 if states_size <= 2**31 else np.int64
-    invalid = index_dtype(-1)
-    logdebug("Index dtype is %s for states_p size of %d", str(index_dtype), states_size)
 
-    def shift(shards, distance):
-        # Device i receives from device i + distance
-        perm = [(i, (i - distance) % nshards) for i in range(nshards)]
-        return jax.lax.ppermute(shards, axes, perm)
+    index_dtype = np.int32 if states_size <= 2**31 else np.int64
+    logdebug("Index dtype is %s for states_p size of %d", str(index_dtype), states_size)
 
     @jax.shard_map(in_specs=(P(), P(axes, None)), out_specs=P(None, axes))
     def _local(xsigs, local):
-        m, nbytes = local.shape
         nsigs = xsigs.shape[0]
-        nremote = bundle * m
         my_idx = jax.lax.axis_index(axes)
+        iota = jax.lax.iota(np.int32, m)
 
-        def match(remotes, istep, xsig, out):
+        def match(remotes, xsig, out_k, istep):
             mapped = jnp.bitwise_xor(local, xsig)
             xsource = match_indices(mapped, remotes, lambda s: s[:, 0] >> 7 == 0)
-            target = jnp.where(xsource != -1, jnp.arange(m), m)  # m -> ignored
-            offset = (my_idx + istep * bundle) * m
-            return out.at[target].set((xsource + offset) % states_size)
+            target = jnp.where(xsource != nremote, iota, m)  # m -> ignored        
+            return set_out(out_k, target, xsource, my_idx, istep)
 
         def match_all(remotes, istep, out):
             remotes = remotes.reshape(nremote, nbytes)
+            return jax.lax.fori_loop(
+                0,
+                nsigs,
+                lambda k, out: out.at[k].set(match(remotes, xsigs[k], out[k], istep)),
+                out
+            )
 
-            def one(k, out):
-                return out.at[k].set(match(remotes, istep, xsigs[k], out[k]))
-
-            return jax.lax.fori_loop(0, nsigs, one, out)
-
-        def step(istep, carry):
-            remotes, out = carry
-            # Issue the transfer first so that it can overlap with the sorts
-            next_remotes = shift(remotes, bundle)
-            return next_remotes, match_all(remotes, istep, out)
-
-        # In step i, remote shard j holds shard (my_idx + i * c + j) % n
-        remotes = jnp.stack([local] + [shift(local, j) for j in range(1, bundle)])
         # Initialize from local so that the carry is device-varying
-        out = jnp.broadcast_to(jnp.full_like(local[:, 0], invalid, dtype=index_dtype), (nsigs, m))
-        if nsteps > 1:
+        out = jnp.broadcast_to(
+            jnp.full_like(local[:, 0], index_dtype(states_size), dtype=index_dtype),
+            (nsigs, m)
+        )
+
+        if bundle == nshards:
+            def set_out(out_k, target, xsource, my_idx, istep):
+                return out_k.at[target].set(xsource)
+
+            remotes = jax.lax.all_gather(local, axes, tiled=True)
+
+        else:
+            def set_out(out_k, target, xsource, my_idx, istep):
+                offset = (my_idx + istep * bundle) * m
+                return out_k.at[target].set((xsource + offset) % states_size)
+
+            def shift(shards, distance):
+                # Device i receives from device i + distance
+                perm = [(i, (i - distance) % nshards) for i in range(nshards)]
+                return jax.lax.ppermute(shards, axes, perm)
+
+            def step(istep, carry):
+                remotes, out = carry
+                # Issue the transfer first so that it can overlap with the sorts
+                next_remotes = shift(remotes, bundle)
+                return next_remotes, match_all(remotes, istep, out)
+
+            # In step i, remote shard j holds shard (my_idx + i * c + j) % n
+            remotes = jnp.stack([local] + [shift(local, j) for j in range(1, bundle)])
             remotes, out = jax.lax.fori_loop(0, nsteps - 1, step, (remotes, out))
+
         return match_all(remotes, nsteps - 1, out)
 
     return _local(jnp.asarray(xsignatures), states_p)
@@ -821,7 +840,6 @@ def apply_xgrp(
     xvec = vec.at[xsource].get(
         mode="fill",
         fill_value=0.0,
-        wrap_negative_indices=False,
         out_sharding=jax.typeof(xsource).sharding,
     )
     return xvec * diagonal
