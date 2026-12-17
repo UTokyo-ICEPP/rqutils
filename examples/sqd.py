@@ -85,6 +85,7 @@ def initialize_tfim(
     num_qubits: int,
     num_active: int,
     hx: float,
+    subspace_frac: float,
     seed: int = 0,
 ) -> tuple[SparsePauliOp, np.ndarray]:
     """Construct an embedded transverse-field Ising model Hamiltonian and a full list of basis
@@ -94,6 +95,7 @@ def initialize_tfim(
         num_qubits: Number of qubits in the returned Pauli op.
         num_active: Actual number of spins in the Ising model.
         hx: Strength of the transverse field.
+        subspace_frac: Fraction of 2**num_qubits of the number of additional redundant bit strings.
         seed: Seed for the pseudo-random number generator used to select the qubits to embed to.
 
     Returns:
@@ -104,10 +106,28 @@ def initialize_tfim(
     embedding = np.sort(rng.choice(num_qubits, num_active, replace=False))
     num_bytes = np.ceil((num_qubits + 1) / 8).astype(int)
 
-    loginfo("Generating states list")
-    
+    mesh = get_abstract_mesh()
+
+    num_add = 0
+    if subspace_frac > 0.0:
+        num_add = int(2**num_active * subspace_frac)
+    if mesh.size > 1 and (r := num_add % mesh.size) != 0:
+        num_add += mesh.size - r
+
+    loginfo("Generating states list (%d+%d)", 2**num_active, num_add)
+
     @jax.jit
-    def make_states_list(indices, emb):
+    def generate_indices():
+        key = jax.random.key(seed)
+        indices = jax.random.permutation(key, 2**num_active)
+        if num_add > 0:
+            key = jax.random.split(key)[0]
+            add_indices = jax.random.choice(key, 2**num_active, (num_add,))
+            indices = jnp.concatenate([indices, add_indices])
+        return indices
+
+    @jax.jit
+    def embed_bits(indices, emb):
         states_p = jnp.zeros(indices.shape + (num_bytes,), dtype=np.uint8)
         for ibit, pos in enumerate(emb):
             ibyte = num_bytes - pos // 8 - 1
@@ -118,26 +138,23 @@ def initialize_tfim(
 
     if (mesh := get_abstract_mesh()).empty:
         @jax.jit
-        def _local(emb):
-            key = jax.random.key(seed)
-            indices = jax.random.permutation(key, 2**num_active)
-            return make_states_list(indices, emb)
+        def make_states_list(emb):
+            return embed_bits(generate_indices(), emb)
         
     else:
         @jax.jit
         @jax.shard_map(in_specs=(P(None),), out_specs=P(mesh.axis_names, None))
-        def _local(emb):
+        def make_states_list(emb):
             block_size = 2**num_active // mesh.size
             start = block_size * jax.lax.axis_index(mesh.axis_names)
-            key = jax.random.key(seed)
             indices = jax.lax.dynamic_slice(
-                jax.random.permutation(key, 2**num_active),
+                generate_indices(),
                 (start,),
                 (block_size,)
             )
-            return make_states_list(indices, emb)
+            return embed_bits(indices, emb)
 
-    states_p = _local(embedding)
+    states_p = make_states_list(embedding)
 
     loginfo("Defining the Hamiltonian")
 
@@ -209,9 +226,9 @@ if __name__ == "__main__":
     parser.add_argument("num_qubits", metavar="NUM", type=int, default=30, help="Number of qubits.")
     parser.add_argument(
         "--tfim",
-        metavar="N",
+        metavar="Q",
         type=int,
-        help="Diagonalize a N-qubit TFIM Hamiltonian embedded in the larger num_qubits Hilbert space.",
+        help="Diagonalize a Q-qubit TFIM Hamiltonian embedded in the larger num_qubits Hilbert space.",
     )
     parser.add_argument("--hx", type=float, default=1.0, help="Transverse field strength")
     parser.add_argument(
@@ -222,7 +239,8 @@ if __name__ == "__main__":
         metavar="FRACTION",
         type=float,
         default=0.01,
-        help="Relative dimensionality of the projection subspace.",
+        help="Relative dimensionality of the projection subspace. For --tfim Q, number of redundant" \
+        " bit strings as a fraction of 2**Q.",
     )
     parser.add_argument("--x-cache", type=int, default=1, help="X cache strategy.")
     parser.add_argument("--z-cache", type=int, default=0, help="Z cache strategy.")
@@ -268,7 +286,9 @@ if __name__ == "__main__":
         jax.set_mesh(mesh)
 
     if options.tfim:
-        hop, states_p = initialize_tfim(options.num_qubits, options.tfim, options.hx, options.seed)
+        hop, states_p = initialize_tfim(
+            options.num_qubits, options.tfim, options.hx, options.subspace_frac, options.seed
+        )
     else:
         hop, states_p = initialize_random(
             options.num_qubits, options.num_paulis, options.subspace_frac, options.seed
